@@ -1,0 +1,184 @@
+# =====================================================================
+#  Alternatívy kódovania bitov watermarku pre program P (jazyk C)
+# =====================================================================
+#
+#  Formát súboru:
+#
+#    @slot <MENO> <POCET_BITOV>   začiatok miesta (slotu) pre watermark;
+#                                 MENO zodpovedá zástupnému symbolu {{MENO}}
+#                                 v zdrojovom kóde programu P
+#    @desc <text>                 slovný popis alternatívy
+#    @alt                         začiatok ďalšej alternatívy; nasledujúce
+#                                 riadky (až po ďalšie @alt / @end) tvoria
+#                                 fragment kódu
+#    @end                         koniec slotu
+#
+#  Slot s k bitmi musí mať presne 2^k navzájom rôznych, sémanticky
+#  ekvivalentných alternatív. Alternatíva s indexom i (počítané od 0)
+#  kóduje hodnotu i zapísanú na k bitoch (MSB first), napr. pre k = 2:
+#  alt0 = 00, alt1 = 01, alt2 = 10, alt3 = 11.
+#
+#  Poradie slotov v tomto súbore určuje poradie, v ktorom sa bity
+#  watermarku do programu vkladajú.
+#
+#  Celková kapacita: 2+3+2+2+1+2+2+2+1+1 = 18 bitov
+# =====================================================================
+
+
+@slot W01 2
+@desc Inkrementácia riadiacej premennej cyklu (alternatívne príkazy)
+@alt
+i++
+@alt
+++i
+@alt
+i += 1
+@alt
+i = i + 1
+@end
+
+
+@slot W02 3
+@desc Poradie nezávislých inicializačných príkazov v bloku (8 z 24 permutácií)
+@alt
+sum = 0;
+evens = 0;
+min = a[0];
+max = a[0];
+@alt
+sum = 0;
+evens = 0;
+max = a[0];
+min = a[0];
+@alt
+evens = 0;
+sum = 0;
+min = a[0];
+max = a[0];
+@alt
+evens = 0;
+sum = 0;
+max = a[0];
+min = a[0];
+@alt
+min = a[0];
+max = a[0];
+sum = 0;
+evens = 0;
+@alt
+max = a[0];
+min = a[0];
+sum = 0;
+evens = 0;
+@alt
+min = a[0];
+max = a[0];
+evens = 0;
+sum = 0;
+@alt
+max = a[0];
+min = a[0];
+evens = 0;
+sum = 0;
+@end
+
+
+@slot W03 2
+@desc Akumulácia súčtu (zložený/jednoduchý priraďovací operátor, indexovanie/ukazovateľ)
+@alt
+sum += a[i];
+@alt
+sum = sum + a[i];
+@alt
+sum = a[i] + sum;
+@alt
+sum += *(a + i);
+@end
+
+
+@slot W04 2
+@desc Podmienka pre nové maximum (ekvivalentné relačné výrazy)
+@alt
+a[i] > max
+@alt
+max < a[i]
+@alt
+!(a[i] <= max)
+@alt
+!(max >= a[i])
+@end
+
+
+@slot W05 1
+@desc Aktualizácia minima (príkaz if vs. ternárny operátor)
+@alt
+if (a[i] < min)
+    min = a[i];
+@alt
+min = (a[i] < min) ? a[i] : min;
+@end
+
+
+@slot W06 2
+@desc Test párnosti čísla (operátor modulo vs. bitový súčin)
+@alt
+a[i] % 2 == 0
+@alt
+(a[i] & 1) == 0
+@alt
+!(a[i] % 2)
+@alt
+!(a[i] & 1)
+@end
+
+
+@slot W07 2
+@desc Výmena dvoch prvkov poľa (pomocná premenná vs. XOR, rôzne poradie)
+@alt
+int t = a[j];
+a[j] = a[j + 1];
+a[j + 1] = t;
+@alt
+int t = a[j + 1];
+a[j + 1] = a[j];
+a[j] = t;
+@alt
+a[j] ^= a[j + 1];
+a[j + 1] ^= a[j];
+a[j] ^= a[j + 1];
+@alt
+a[j + 1] ^= a[j];
+a[j] ^= a[j + 1];
+a[j + 1] ^= a[j];
+@end
+
+
+@slot W08 2
+@desc Výpočet priemeru (rôzne spôsoby pretypovania na double)
+@alt
+(double)sum / n
+@alt
+sum / (double)n
+@alt
+1.0 * sum / n
+@alt
+(double)sum / (double)n
+@end
+
+
+@slot W09 1
+@desc Výpis hlavičky (alternatívne knižničné funkcie printf vs. puts)
+@alt
+printf("Program P - statistika postupnosti\n");
+@alt
+puts("Program P - statistika postupnosti");
+@end
+
+
+@slot W10 1
+@desc Návratová hodnota programu (literál vs. makro zo stdlib.h)
+@alt
+return 0;
+@alt
+return EXIT_SUCCESS;
+@end
