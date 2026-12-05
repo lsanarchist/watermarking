@@ -5,8 +5,7 @@
 #  Formát súboru:
 #
 #    @slot <MENO> <POCET_BITOV>   začiatok miesta (slotu) pre watermark;
-#                                 MENO zodpovedá zástupnému symbolu {{MENO}}
-#                                 v zdrojovom kóde programu P
+#                                 MENO je len pomenovanie slotu
 #    @desc <text>                 slovný popis alternatívy
 #    @alt                         začiatok ďalšej alternatívy; nasledujúce
 #                                 riadky (až po ďalšie @alt / @end) tvoria
@@ -21,6 +20,14 @@
 #  Poradie slotov v tomto súbore určuje poradie, v ktorom sa bity
 #  watermarku do programu vkladajú.
 #
+#  Program P je bežný zdrojový kód v C bez akýchkoľvek značiek. Vkladač
+#  nájde slot podľa toho, že v programe stojí jedna z jeho alternatív.
+#  Preto sa každý slot musí v programe P vyskytovať práve raz a
+#  alternatíva musí byť dosť dlhá, aby bolo miesto jednoznačné (napr.
+#  W01 obsahuje celú hlavičku cyklu, lebo samotné i++ je v programe
+#  viackrát). Porovnáva sa po lexikálnych tokenoch, takže na medzerách,
+#  odsadení a komentároch nezáleží.
+#
 #  Celková kapacita: 2+3+2+2+1+2+2+2+1+1 = 18 bitov
 # =====================================================================
 
@@ -28,13 +35,13 @@
 @slot W01 2
 @desc Inkrementácia riadiacej premennej cyklu (alternatívne príkazy)
 @alt
-i++
+for (i = 0; i < n; i++) {
 @alt
-++i
+for (i = 0; i < n; ++i) {
 @alt
-i += 1
+for (i = 0; i < n; i += 1) {
 @alt
-i = i + 1
+for (i = 0; i < n; i = i + 1) {
 @end
 
 
@@ -156,13 +163,13 @@ a[j + 1] ^= a[j];
 @slot W08 2
 @desc Výpočet priemeru (rôzne spôsoby pretypovania na double)
 @alt
-(double)sum / n
+avg = (double)sum / n;
 @alt
-sum / (double)n
+avg = sum / (double)n;
 @alt
-1.0 * sum / n
+avg = 1.0 * sum / n;
 @alt
-(double)sum / (double)n
+avg = (double)sum / (double)n;
 @end
 
 

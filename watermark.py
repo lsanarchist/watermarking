@@ -6,21 +6,27 @@ vloženého do zdrojového kódu výberom alternatívnych fragmentov kódu.
     p_w = V(p, w, a_v)      embed   - vloží watermark w do programu p
     w   = R(p_w, a_r)       extract - z programu p_w extrahuje watermark
 
+Program P je bežný zdrojový kód v jazyku C bez akýchkoľvek značiek - dá sa
+priamo preložiť a spustiť. Miesta pre watermark (sloty) vkladač nájde sám:
+slot je miesto, kde v programe stojí jedna z alternatív daného slotu.
+Program P je "upravený na vkladanie watermarku" tým, že každý slot sa
+v ňom vyskytuje práve raz. Kód sa porovnáva po lexikálnych tokenoch, takže
+na medzerách, odsadení a komentároch nezáleží.
+
 Vstup vkladača:
   1. počet bitov watermarku                       (-n)
   2. súbor s alternatívami kódovania bitov        (-a, napr. alternativy.txt)
-  3. zdrojový kód programu P so zástupnými
-     symbolmi {{Wxx}} pre miesta watermarku       (-p, napr. program_P.tpl.c)
+  3. zdrojový kód programu P                      (-p, napr. program_P.c)
   + samotná sekvencia bitov watermarku            (-w alebo --text)
 
 Výstup vkladača:
   upravený zdrojový kód programu P s vloženým watermarkom (-o alebo stdout)
 
 Príklady:
-  python3 watermark.py info    -a alternativy.txt -p program_P.tpl.c
+  python3 watermark.py info    -a alternativy.txt -p program_P.c
   python3 watermark.py embed   -n 16 -w 0100000101000010 \\
-                               -a alternativy.txt -p program_P.tpl.c -o program_P.c
-  python3 watermark.py extract -n 16 -a alternativy.txt -p program_P.tpl.c -i program_P.c
+                               -a alternativy.txt -p program_P.c -o program_P_wm.c
+  python3 watermark.py extract -n 16 -a alternativy.txt -i program_P_wm.c
 """
 
 import argparse
@@ -29,12 +35,46 @@ import re
 import sys
 from dataclasses import dataclass, field
 
-PLACEHOLDER_RE = re.compile(r"\{\{(\w+)\}\}")
-
 
 class WatermarkError(Exception):
     pass
 
+
+# ---------------------------------------------------------------------------
+# Lexikálna analýza zdrojového kódu C
+# ---------------------------------------------------------------------------
+
+TOKEN_RE = re.compile(r"""
+    (?P<skip> \s+ | //[^\n]* | /\*.*?\*/ )          # biele znaky a komentáre
+  | (?P<tok>
+        "(?:\\.|[^"\\\n])*"                         # reťazec
+      | '(?:\\.|[^'\\\n])*'                         # znak
+      | [A-Za-z_]\w*                                # identifikátor
+      | \.?\d[\w.]*                                 # číslo
+      | \.\.\. | <<= | >>= | -> | \+\+ | -- | << | >> | && | \|\|
+      | [-+*/%&|^!=<>]=                             # zložené operátory
+      | \S                                          # ostatné znaky
+    )
+""", re.S | re.X)
+
+
+def tokenize(code):
+    """Vráti zoznam tokenov (text, začiatok, koniec); komentáre vynechá."""
+    return [(m.group(), m.start(), m.end())
+            for m in TOKEN_RE.finditer(code) if m.lastgroup == "tok"]
+
+
+def token_texts(code):
+    return tuple(t[0] for t in tokenize(code))
+
+
+def line_of(source, pos):
+    return source.count("\n", 0, pos) + 1
+
+
+# ---------------------------------------------------------------------------
+# Načítanie a kontrola alternatív
+# ---------------------------------------------------------------------------
 
 @dataclass
 class Slot:
@@ -43,11 +83,8 @@ class Slot:
     bits: int
     desc: str = ""
     alts: list = field(default_factory=list)
+    patterns: list = field(default_factory=list)     # tokeny každej alternatívy
 
-
-# ---------------------------------------------------------------------------
-# Načítanie a kontrola vstupov
-# ---------------------------------------------------------------------------
 
 def _strip_blank_lines(lines):
     while lines and not lines[0].strip():
@@ -57,9 +94,9 @@ def _strip_blank_lines(lines):
     return "\n".join(line.rstrip() for line in lines)
 
 
-def _normalize(code):
-    """Kód bez bielych znakov - na porovnávanie fragmentov."""
-    return "".join(code.split())
+def _contains(seq, sub):
+    n = len(sub)
+    return any(seq[i:i + n] == sub for i in range(len(seq) - n + 1))
 
 
 def load_alternatives(path):
@@ -109,6 +146,8 @@ def load_alternatives(path):
 
     if cur is not None:
         raise WatermarkError(f"{path}: chýba @end pre slot {cur.name}")
+    for s in slots:
+        s.patterns = [token_texts(a) for a in s.alts]
     validate_slots(slots)
     return slots
 
@@ -127,48 +166,81 @@ def validate_slots(slots):
             raise WatermarkError(
                 f"slot {s.name}: pre {s.bits} bit(y) treba {2 ** s.bits} "
                 f"alternatív, zadaných je {len(s.alts)}")
-        seen = {}
-        for i, alt in enumerate(s.alts):
-            if not alt:
+        for i, pat in enumerate(s.patterns):
+            if not pat:
                 raise WatermarkError(f"slot {s.name}: alternatíva {i} je prázdna")
-            key = _normalize(alt)
-            if key in seen:
-                raise WatermarkError(
-                    f"slot {s.name}: alternatívy {seen[key]} a {i} sú totožné "
-                    f"(nedali by sa rozlíšiť pri extrakcii)")
-            seen[key] = i
+            for j, other in enumerate(s.patterns):
+                if i != j and _contains(other, pat):
+                    raise WatermarkError(
+                        f"slot {s.name}: alternatíva {i} je totožná s alternatívou {j} "
+                        f"alebo je jej časťou (nedali by sa rozlíšiť)")
 
 
-def load_template(path, slots):
-    with open(path, encoding="utf-8") as f:
-        template = f.read()
-    check_template(template, slots)
-    return template
+# ---------------------------------------------------------------------------
+# Vyhľadanie slotov v programe
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Found:
+    """Slot nájdený v konkrétnom programe."""
+    slot: Slot
+    alt: int        # ktorá alternatíva tam stojí
+    start: int      # poloha v zdrojovom kóde (znaky)
+    end: int
 
 
-def check_template(template, slots):
-    by_name = {s.name: s for s in slots}
-    used = {}
-    for m in PLACEHOLDER_RE.finditer(template):
-        name = m.group(1)
-        if name not in by_name:
-            raise WatermarkError(f"šablóna obsahuje {{{{{name}}}}}, slot {name} nie je definovaný")
-        used[name] = used.get(name, 0) + 1
-        # viacriadkový fragment smie stáť len samostatne na riadku
-        line_start = template.rfind("\n", 0, m.start()) + 1
-        line_end = template.find("\n", m.end())
-        line_end = len(template) if line_end == -1 else line_end
-        inline = template[line_start:m.start()].strip() or template[m.end():line_end].strip()
-        if inline and any("\n" in a for a in by_name[name].alts):
-            raise WatermarkError(
-                f"slot {name}: viacriadkové alternatívy, ale {{{{{name}}}}} "
-                f"nie je v šablóne samostatne na riadku")
+def locate(source, slots):
+    """Nájde v programe každý slot; vráti {meno: Found}.
+
+    Každý slot sa musí v programe vyskytovať práve raz (v podobe ľubovoľnej
+    svojej alternatívy) a sloty sa nesmú prekrývať.
+    """
+    toks = tokenize(source)
+    texts = [t[0] for t in toks]
+    found = {}
     for s in slots:
-        if used.get(s.name, 0) != 1:
+        hits = []
+        for ai, pat in enumerate(s.patterns):
+            n = len(pat)
+            for i in range(len(texts) - n + 1):
+                if texts[i] == pat[0] and tuple(texts[i:i + n]) == pat:
+                    hits.append(Found(s, ai, toks[i][1], toks[i + n - 1][2]))
+        if not hits:
             raise WatermarkError(
-                f"slot {s.name} sa musí v šablóne vyskytovať práve raz "
-                f"(výskytov: {used.get(s.name, 0)})")
+                f"slot {s.name}: v programe nie je žiadna z jeho "
+                f"alternatív - program bol zmenený alebo nie je pripravený na watermark")
+        if len(hits) > 1:
+            lines = ", ".join(str(line_of(source, h.start)) for h in hits)
+            raise WatermarkError(
+                f"slot {s.name}: alternatívy sa v programe vyskytujú viackrát "
+                f"(riadky {lines}) - miesto nie je jednoznačné")
+        found[s.name] = hits[0]
 
+    spans = sorted(found.values(), key=lambda f: f.start)
+    for a, b in zip(spans, spans[1:]):
+        if b.start < a.end:
+            raise WatermarkError(f"sloty {a.slot.name} a {b.slot.name} sa v programe prekrývajú")
+    return found
+
+
+def render(source, found, choice):
+    """Na miesto každého slotu dosadí zvolenú alternatívu (so zachovaním odsadenia)."""
+    out, last = [], 0
+    for f in sorted(found.values(), key=lambda f: f.start):
+        frag = f.slot.alts[choice[f.slot.name]]
+        line_start = source.rfind("\n", 0, f.start) + 1
+        indent = re.match(r"[ \t]*", source[line_start:]).group()
+        first, *rest = frag.split("\n")
+        frag = "\n".join([first] + [indent + l if l else l for l in rest])
+        out += [source[last:f.start], frag]
+        last = f.end
+    out.append(source[last:])
+    return "".join(out)
+
+
+# ---------------------------------------------------------------------------
+# Bity watermarku
+# ---------------------------------------------------------------------------
 
 def parse_bits(text):
     bits = re.sub(r"[\s_]", "", text)
@@ -185,10 +257,6 @@ def bits_to_text(bits):
     data = bytes(int(bits[i:i + 8], 2) for i in range(0, len(bits) - len(bits) % 8, 8))
     return data.decode("utf-8", errors="replace")
 
-
-# ---------------------------------------------------------------------------
-# Kľúč: voliteľná permutácia poradia slotov a priradenia hodnôt alternatívam
-# ---------------------------------------------------------------------------
 
 def keyed_layout(slots, key):
     """Vráti (poradie slotov, {meno: permutácia}) odvodené z tajného kľúča.
@@ -230,60 +298,39 @@ def choose_alternatives(slots, bits, key=None):
     return choice
 
 
-def render(template, slots, choice):
-    """Nahradí zástupné symboly zvolenými alternatívami (so zachovaním odsadenia)."""
-    by_name = {s.name: s for s in slots}
-
-    def repl(m):
-        frag = by_name[m.group(1)].alts[choice[m.group(1)]]
-        line_start = template.rfind("\n", 0, m.start()) + 1
-        indent = template[line_start:m.start()]
-        lines = frag.split("\n")
-        return "\n".join([lines[0]] + [indent + l if l else l for l in lines[1:]])
-
-    return PLACEHOLDER_RE.sub(repl, template)
-
-
-def embed(template, slots, bits, key=None):
+def embed(source, slots, bits, key=None):
+    found = locate(source, slots)
     choice = choose_alternatives(slots, bits, key)
-    return render(template, slots, choice), choice
+    result = render(source, found, choice)
+    # kontrola: výsledok musí byť jednoznačný a watermark sa z neho musí dať prečítať
+    if extract(result, slots, len(bits), key) != bits:
+        raise WatermarkError("vložený watermark sa nedá spätne prečítať")
+    return result, choice
 
 
 # ---------------------------------------------------------------------------
-# Rozpoznávač R(p_w, a_r)  (informované rozpoznávanie: šablóna + alternatívy)
+# Rozpoznávač R(p_w, a_r)
 # ---------------------------------------------------------------------------
 
-def _ws_pattern(code):
-    """Regex pre fragment kódu, tolerantný voči zmenám bielych znakov."""
-    return r"\s*".join(re.escape(tok) for tok in code.split())
+def canonical(source, found):
+    """Tokeny programu, v ktorom sú všetky sloty nastavené na alternatívu 0."""
+    return token_texts(render(source, found, {name: 0 for name in found}))
 
 
-def build_recognizer(template, slots):
-    by_name = {s.name: s for s in slots}
-    parts, last = [], 0
-    for m in PLACEHOLDER_RE.finditer(template):
-        parts.append(_ws_pattern(template[last:m.start()]))
-        s = by_name[m.group(1)]
-        alts = "|".join(f"(?:{_ws_pattern(a)})" for a in s.alts)
-        parts.append(f"(?P<{s.name}>{alts})")
-        last = m.end()
-    parts.append(_ws_pattern(template[last:]))
-    return re.compile(r"\s*" + r"\s*".join(parts) + r"\s*")
+def extract(source, slots, nbits=None, key=None, original=None):
+    """Extrahuje watermark.
 
-
-def extract(source, template, slots, nbits=None, key=None):
-    m = build_recognizer(template, slots).fullmatch(source)
-    if m is None:
-        raise WatermarkError(
-            "program nezodpovedá šablóne - kód bol zmenený aj mimo miest "
-            "watermarku, watermark sa nedá rozpoznať")
+    Ak je zadaný aj pôvodný program P (`original`), overí navyše, že sa
+    program s watermarkom od neho nelíši nikde mimo slotov.
+    """
+    found = locate(source, slots)
+    if original is not None:
+        if canonical(source, found) != canonical(original, locate(original, slots)):
+            raise WatermarkError(
+                "program sa od programu P líši aj mimo miest watermarku - "
+                "nejde o (nezmenenú) kópiu programu P")
     order, perms = keyed_layout(slots, key)
-    bits = []
-    for s in order:
-        found = _normalize(m.group(s.name))
-        idx = next(i for i, a in enumerate(s.alts) if _normalize(a) == found)
-        bits.append(f"{perms[s.name].index(idx):0{s.bits}b}")
-    bits = "".join(bits)
+    bits = "".join(f"{perms[s.name].index(found[s.name].alt):0{s.bits}b}" for s in order)
     return bits if nbits is None else bits[:nbits]
 
 
@@ -291,24 +338,34 @@ def extract(source, template, slots, nbits=None, key=None):
 # Príkazový riadok
 # ---------------------------------------------------------------------------
 
-def print_layout(slots, choice=None, key=None, out=sys.stderr):
+def read_file(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def print_layout(slots, choice=None, key=None, source=None, found=None, out=sys.stderr):
     order, perms = keyed_layout(slots, key)
     pos = 0
-    print(f"{'slot':<5} {'bity':>4}  {'pozície':<8} {'alt':>3}  popis", file=out)
+    print(f"{'slot':<5} {'bity':>4}  {'pozície':<8} {'alt':>3}  {'riadok':>6}  popis", file=out)
     for s in order:
         span = f"{pos}-{pos + s.bits - 1}" if s.bits > 1 else f"{pos}"
         alt = "" if choice is None else choice[s.name]
-        print(f"{s.name:<5} {s.bits:>4}  {span:<8} {alt:>3}  {s.desc}", file=out)
+        line = "" if found is None else line_of(source, found[s.name].start)
+        print(f"{s.name:<5} {s.bits:>4}  {span:<8} {alt:>3}  {line:>6}  {s.desc}", file=out)
         pos += s.bits
     print(f"kapacita: {pos} bitov", file=out)
 
 
 def cmd_info(args):
     slots = load_alternatives(args.alternatives)
+    source = found = choice = None
     if args.program:
-        load_template(args.program, slots)
-        print(f"šablóna {args.program}: OK (všetkých {len(slots)} slotov nájdených)")
-    print_layout(slots, key=args.key, out=sys.stdout)
+        source = read_file(args.program)
+        found = locate(source, slots)
+        choice = {name: f.alt for name, f in found.items()}
+        print(f"program {args.program}: OK (všetkých {len(slots)} slotov nájdených, "
+              f"každý práve raz)")
+    print_layout(slots, choice, args.key, source, found, out=sys.stdout)
     for s in slots:
         print(f"\n[{s.name}] {s.desc}")
         for i, a in enumerate(s.alts):
@@ -320,7 +377,7 @@ def cmd_info(args):
 
 def cmd_embed(args):
     slots = load_alternatives(args.alternatives)
-    template = load_template(args.program, slots)
+    source = read_file(args.program)
 
     if args.text is not None:
         bits = text_to_bits(args.text)
@@ -332,7 +389,7 @@ def cmd_embed(args):
         raise WatermarkError(
             f"zadaný počet bitov je {args.nbits}, watermark má {len(bits)} bitov")
 
-    result, choice = embed(template, slots, bits, args.key)
+    result, choice = embed(source, slots, bits, args.key)
 
     if args.output:
         with open(args.output, "w", encoding="utf-8") as f:
@@ -342,17 +399,16 @@ def cmd_embed(args):
 
     if not args.quiet:
         print(f"watermark ({len(bits)} b): {bits}", file=sys.stderr)
-        print_layout(slots, choice, args.key)
+        print_layout(slots, choice, args.key, result, locate(result, slots))
         if args.output:
             print(f"výstup zapísaný do {args.output}", file=sys.stderr)
 
 
 def cmd_extract(args):
     slots = load_alternatives(args.alternatives)
-    template = load_template(args.program, slots)
-    with open(args.input, encoding="utf-8") as f:
-        source = f.read()
-    bits = extract(source, template, slots, args.nbits, args.key)
+    source = read_file(args.input)
+    original = read_file(args.program) if args.program else None
+    bits = extract(source, slots, args.nbits, args.key, original)
     print(bits)
     if args.text:
         print(bits_to_text(bits))
@@ -373,7 +429,7 @@ def main(argv=None):
     p.add_argument("-n", "--nbits", type=int, required=True,
                    help="počet bitov vkladaného watermarku")
     p.add_argument("-p", "--program", required=True,
-                   help="zdrojový kód programu P so zástupnými symbolmi {{Wxx}}")
+                   help="zdrojový kód programu P (bežný kód v C)")
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument("-w", "--watermark", help="watermark ako sekvencia bitov, napr. 1011001")
     g.add_argument("-t", "--text", help="watermark ako text (8 bitov UTF-8 na bajt)")
@@ -383,15 +439,16 @@ def main(argv=None):
 
     p = sub.add_parser("extract", help="extrahovať watermark z programu P_w")
     common(p)
-    p.add_argument("-p", "--program", required=True, help="šablóna programu P")
     p.add_argument("-i", "--input", required=True, help="program s watermarkom")
+    p.add_argument("-p", "--program",
+                   help="voliteľne pôvodný program P - overí, že kód nebol zmenený mimo slotov")
     p.add_argument("-n", "--nbits", type=int, help="počet bitov (predvolene celá kapacita)")
     p.add_argument("-t", "--text", action="store_true", help="dekódovať bity aj ako text")
     p.set_defaults(func=cmd_extract)
 
     p = sub.add_parser("info", help="vypísať sloty, alternatívy a kapacitu")
     common(p)
-    p.add_argument("-p", "--program", help="voliteľne skontrolovať aj šablónu")
+    p.add_argument("-p", "--program", help="voliteľne nájsť sloty v programe P")
     p.set_defaults(func=cmd_info)
 
     args = ap.parse_args(argv)

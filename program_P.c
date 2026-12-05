@@ -30,7 +30,9 @@ static void bubble_sort(int *a, int n)
     for (i = 0; i < n - 1; i++) {
         for (j = 0; j < n - 1 - i; j++) {
             if (a[j] > a[j + 1]) {
-                {{W07}}
+                int t = a[j];
+                a[j] = a[j + 1];
+                a[j + 1] = t;
             }
         }
     }
@@ -41,16 +43,20 @@ static void print_stats(const int *a, int n)
     int i, sum, evens, min, max;
     double avg;
 
-    {{W02}}
-    for (i = 0; i < n; {{W01}}) {
-        {{W03}}
-        {{W05}}
-        if ({{W04}})
+    sum = 0;
+    evens = 0;
+    min = a[0];
+    max = a[0];
+    for (i = 0; i < n; i++) {
+        sum += a[i];
+        if (a[i] < min)
+            min = a[i];
+        if (a[i] > max)
             max = a[i];
-        if ({{W06}})
+        if (a[i] % 2 == 0)
             evens++;
     }
-    avg = {{W08}};
+    avg = (double)sum / n;
 
     printf("pocet    : %d\n", n);
     printf("sucet    : %d\n", sum);
@@ -66,7 +72,7 @@ int main(int argc, char *argv[])
     int data[MAX_COUNT];
     int n, i;
 
-    {{W09}}
+    printf("Program P - statistika postupnosti\n");
     if (argc > 1) {
         n = 0;
         for (i = 1; i < argc && n < MAX_COUNT; i++)
@@ -82,5 +88,5 @@ int main(int argc, char *argv[])
     bubble_sort(data, n);
     print_array("zoradene", data, n);
 
-    {{W10}}
+    return 0;
 }
